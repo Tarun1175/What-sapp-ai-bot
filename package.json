@@ -1,6 +1,6 @@
 {
-  "name": "whatsapp-ai-bot",
-  "version": "1.0.2",
+  "name": "whatsapp-ai-assistant",
+  "version": "1.0.3",
   "type": "module",
   "main": "server.js",
   "scripts": {
