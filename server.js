@@ -1,424 +1,980 @@
+
 import express from 'express';
-import makeWASocket, { 
-    useMultiFileAuthState, 
-    DisconnectReason 
+import makeWASocket, {
+    useMultiFileAuthState,
+    DisconnectReason
 } from '@whiskeysockets/baileys';
+
 import pino from 'pino';
 import cron from 'node-cron';
 import OpenAI from 'openai';
 import dotenv from 'dotenv';
 import QRCode from 'qrcode';
 import fs from 'fs';
+import path from 'path';
+import basicAuth from 'express-basic-auth';
 
 dotenv.config();
 
-const app = express();
-const PORT = process.env.PORT || 8080;
+// ==========================================
+// 1. CONFIGURATION
+// ==========================================
 
-const openai = process.env.OPENAI_API_KEY 
+const app = express();
+
+const PORT = process.env.PORT || 8080;
+const AUTH_DIR = 'session_auth';
+const REMINDER_FILE = 'reminders.json';
+
+const DASHBOARD_USER = process.env.DASHBOARD_USER;
+const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD;
+
+if (!DASHBOARD_USER || !DASHBOARD_PASSWORD) {
+    throw new Error('Dashboard credentials missing in .env');
+}
+
+if (!process.env.OPENAI_API_KEY) {
+    console.warn('OPENAI_API_KEY missing. AI replies disabled.');
+}
+
+const openai = process.env.OPENAI_API_KEY
     ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
     : null;
 
-// Application State
+app.use(express.json({ limit: '20kb' }));
+
+// Protect dashboard and APIs.
+app.use(basicAuth({
+    users: {
+        [DASHBOARD_USER]: DASHBOARD_PASSWORD
+    },
+    challenge: true
+}));
+
+// ==========================================
+// 2. APPLICATION STATE
+// ==========================================
+
 let sock = null;
-let currentQR = "";
-let connectionState = "initializing"; // 'initializing' | 'waiting_auth' | 'connected'
-let lastLog = "Booting server...";
+let currentQR = '';
+let connectionState = 'initializing';
+let lastLog = 'Starting server...';
+
+let activeGeneration = 0;
 let isSchedulerRunning = false;
-const reminderQueue = [];
 
-app.use(express.json());
+const processedMessages = new Set();
+const senderCooldown = new Map();
+
+let reminderQueue = [];
+
+if (fs.existsSync(REMINDER_FILE)) {
+    try {
+        reminderQueue = JSON.parse(
+            fs.readFileSync(REMINDER_FILE, 'utf8')
+        );
+    } catch (err) {
+        console.error('Reminder file error:', err.message);
+    }
+}
+
+function saveReminders() {
+    const tempFile = `${REMINDER_FILE}.tmp`;
+
+    fs.writeFileSync(
+        tempFile,
+        JSON.stringify(reminderQueue, null, 2)
+    );
+
+    fs.renameSync(tempFile, REMINDER_FILE);
+}
+
+function updateLog(message) {
+    lastLog = message;
+    console.log(`[APP] ${message}`);
+}
 
 // ==========================================
-// 1. Mobile-Optimized Dashboard UI
+// 3. DASHBOARD
 // ==========================================
+
 app.get('/', (req, res) => {
-    res.send(`
-<!DOCTYPE html>
+    res.send(`<!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>WhatsApp Assistant</title>
-    <style>
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 20px; display: flex; justify-content: center; }
-        .container { width: 100%; max-width: 440px; background: #1e293b; border-radius: 16px; padding: 24px; box-shadow: 0 10px 25px rgba(0,0,0,0.4); border: 1px solid #334155; }
-        h1 { font-size: 20px; text-align: center; margin-bottom: 8px; color: #38bdf8; }
-        .badge { display: inline-block; padding: 6px 14px; border-radius: 9999px; font-size: 12px; font-weight: bold; margin-bottom: 15px; text-transform: uppercase; }
-        .badge-connected { background: #065f46; color: #34d399; }
-        .badge-waiting_auth { background: #1e3a8a; color: #60a5fa; }
-        .badge-initializing { background: #78350f; color: #fbbf24; }
-        .tabs { display: flex; gap: 8px; margin-bottom: 15px; }
-        .tab-btn { flex: 1; padding: 12px; background: #0f172a; border: 1px solid #334155; color: #94a3b8; border-radius: 8px; font-weight: 600; cursor: pointer; }
-        .tab-btn.active { background: #38bdf8; color: #0f172a; border-color: #38bdf8; }
-        .tab-content { display: none; text-align: center; }
-        .tab-content.active { display: block; }
-        .qr-wrapper { background: white; padding: 16px; border-radius: 12px; display: inline-block; margin: 10px auto; min-width: 240px; min-height: 240px; }
-        .qr-wrapper img { width: 230px; height: 230px; display: block; }
-        input[type="tel"] { width: 100%; padding: 14px; background: #0f172a; border: 1px solid #334155; border-radius: 8px; color: white; font-size: 16px; margin-bottom: 12px; }
-        button.action-btn { width: 100%; padding: 14px; background: #0284c7; color: white; border: none; border-radius: 8px; font-weight: bold; font-size: 15px; cursor: pointer; }
-        button.action-btn:disabled { background: #475569; }
-        .code-display { font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #38bdf8; background: #0f172a; border: 2px dashed #0284c7; padding: 16px; border-radius: 8px; margin: 15px 0; }
-        .instructions { font-size: 13px; color: #94a3b8; line-height: 1.6; text-align: left; background: #0f172a; padding: 14px; border-radius: 8px; margin-top: 15px; }
-        .debug-box { font-family: monospace; font-size: 11px; color: #94a3b8; background: #090d16; padding: 10px; border-radius: 6px; margin-top: 15px; text-align: left; word-break: break-all; }
-        .reset-btn { width: 100%; margin-top: 20px; padding: 10px; background: transparent; border: 1px solid #ef4444; color: #ef4444; border-radius: 8px; font-size: 13px; font-weight: bold; cursor: pointer; }
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WhatsApp AI Assistant</title>
+
+<style>
+* {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
+
+body {
+    font-family: Arial, sans-serif;
+    background: #0f172a;
+    color: #f8fafc;
+    padding: 20px;
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+}
+
+.container {
+    width: 100%;
+    max-width: 440px;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 16px;
+    padding: 24px;
+    text-align: center;
+}
+
+h1 {
+    color: #38bdf8;
+    font-size: 22px;
+    margin-bottom: 15px;
+}
+
+.badge {
+    display: inline-block;
+    padding: 8px 15px;
+    border-radius: 30px;
+    font-size: 12px;
+    font-weight: bold;
+    margin-bottom: 20px;
+}
+
+.connected {
+    background: #065f46;
+    color: #34d399;
+}
+
+.waiting_auth {
+    background: #1e3a8a;
+    color: #60a5fa;
+}
+
+.initializing {
+    background: #78350f;
+    color: #fbbf24;
+}
+
+.qr-wrapper {
+    background: white;
+    padding: 12px;
+    border-radius: 12px;
+    display: inline-block;
+    margin: 15px 0;
+    min-width: 250px;
+    min-height: 250px;
+}
+
+.qr-wrapper img {
+    width: 230px;
+    height: 230px;
+}
+
+#qr-placeholder {
+    color: #111827;
+    width: 230px;
+    height: 230px;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    font-size: 13px;
+}
+
+.instructions {
+    background: #0f172a;
+    color: #94a3b8;
+    padding: 15px;
+    border-radius: 10px;
+    font-size: 13px;
+    line-height: 1.8;
+    text-align: left;
+    margin-top: 15px;
+}
+
+.debug {
+    margin-top: 20px;
+    padding: 12px;
+    background: #090d16;
+    border-radius: 8px;
+    font-size: 12px;
+    color: #94a3b8;
+    text-align: left;
+    overflow-wrap: anywhere;
+}
+
+button {
+    width: 100%;
+    padding: 13px;
+    border: none;
+    border-radius: 8px;
+    font-weight: bold;
+    font-size: 14px;
+    cursor: pointer;
+    margin-top: 15px;
+}
+
+.reset {
+    background: transparent;
+    border: 1px solid #ef4444;
+    color: #ef4444;
+}
+
+.hidden {
+    display: none !important;
+}
+
+#connected-view {
+    padding: 30px 5px;
+    color: #34d399;
+}
+
+#connected-view p {
+    color: #94a3b8;
+    margin-top: 12px;
+    line-height: 1.6;
+    font-size: 14px;
+}
+</style>
 </head>
+
 <body>
-    <div class="container">
-        <h1>WhatsApp AI Assistant</h1>
-        <div style="text-align: center;">
-            <span id="status-badge" class="badge badge-initializing">INITIALIZING</span>
-        </div>
 
-        <div id="auth-view">
-            <div class="tabs">
-                <button id="btn-tab-qr" class="tab-btn active" onclick="switchTab('qr')">Option 1: QR Code</button>
-                <button id="btn-tab-code" class="tab-btn" onclick="switchTab('code')">Option 2: Pair Code</button>
+<div class="container">
+
+    <h1>WhatsApp AI Assistant</h1>
+
+    <span id="status" class="badge initializing">
+        INITIALIZING
+    </span>
+
+    <div id="auth-view">
+
+        <div class="qr-wrapper">
+
+            <img id="qr-image"
+                 class="hidden"
+                 alt="WhatsApp QR Code">
+
+            <div id="qr-placeholder">
+                Waiting for QR generation...
             </div>
 
-            <div id="tab-qr" class="tab-content active">
-                <div class="qr-wrapper">
-                    <img id="qr-image" src="" alt="WhatsApp QR Code" style="display:none;" />
-                    <p id="qr-placeholder" style="color: #0f172a; padding-top: 95px; font-size: 13px; font-weight: bold;">Generating QR Code...</p>
-                </div>
-                <div class="instructions">
-                    1. Open WhatsApp or WhatsApp Business<br>
-                    2. Go to <b>Linked Devices</b> &gt; <b>Link a Device</b><br>
-                    3. Point camera at this QR code
-                </div>
-            </div>
-
-            <div id="tab-code" class="tab-content">
-                <input type="tel" id="phone-input" placeholder="e.g. 15551234567 (with country code)" />
-                <button id="btn-generate-code" class="action-btn" onclick="requestPairingCode()">Generate 8-Digit Code</button>
-
-                <div id="pairing-result" style="display: none;">
-                    <div class="code-display" id="pairing-code-text">----</div>
-                    <div class="instructions">
-                        1. Open WhatsApp &gt; <b>Linked Devices</b> &gt; <b>Link a Device</b><br>
-                        2. Tap <b>"Link with phone number instead"</b><br>
-                        3. Enter the 8-digit code shown above
-                    </div>
-                </div>
-            </div>
         </div>
 
-        <div id="connected-view" style="display: none; text-align: center;">
-            <h3 style="color: #34d399; margin: 15px 0 10px;">✅ Bot is Active & Online</h3>
-            <p style="color: #94a3b8; font-size: 14px; margin-bottom: 20px;">The bot is successfully connected. It is actively answering messages and scheduling reminders.</p>
+        <div class="instructions">
+            <b>Connect your WhatsApp:</b><br>
+            1. Open WhatsApp on your phone.<br>
+            2. Open Linked Devices.<br>
+            3. Select Link a Device.<br>
+            4. Scan the QR code displayed above.
         </div>
 
-        <div class="debug-box">
-            <b>Status:</b> <span id="debug-text">Booting...</span>
-        </div>
-
-        <button class="reset-btn" onclick="forceResetSession()">🔄 Reset Session / New QR</button>
     </div>
 
-    <script>
-        function switchTab(type) {
-            document.getElementById('btn-tab-qr').classList.toggle('active', type === 'qr');
-            document.getElementById('btn-tab-code').classList.toggle('active', type === 'code');
-            document.getElementById('tab-qr').classList.toggle('active', type === 'qr');
-            document.getElementById('tab-code').classList.toggle('active', type === 'code');
+    <div id="connected-view" class="hidden">
+
+        <h3>✓ WhatsApp Connected</h3>
+
+        <p>
+            Your assistant is online.
+            Incoming private messages can now receive
+            automatic AI responses.
+        </p>
+
+    </div>
+
+    <div class="debug">
+        <b>Server status:</b>
+        <span id="debug-text">Starting...</span>
+    </div>
+
+    <button class="reset" onclick="resetSession()">
+        Reset WhatsApp Session
+    </button>
+
+</div>
+
+<script>
+
+let previousQR = '';
+
+async function pollStatus() {
+
+    try {
+
+        const response = await fetch('/api/status', {
+            cache: 'no-store'
+        });
+
+        if (!response.ok) {
+            throw new Error('Status request failed');
         }
 
-        async function pollStatus() {
-            try {
-                const res = await fetch('/api/status');
-                const data = await res.json();
+        const data = await response.json();
 
-                const badge = document.getElementById('status-badge');
-                badge.className = 'badge badge-' + data.status;
-                badge.innerText = data.status.replace('_', ' ').toUpperCase();
+        const badge = document.getElementById('status');
 
-                document.getElementById('debug-text').innerText = data.lastLog;
+        badge.className = 'badge ' + data.status;
 
-                if (data.status === 'connected') {
-                    document.getElementById('auth-view').style.display = 'none';
-                    document.getElementById('connected-view').style.display = 'block';
-                } else {
-                    document.getElementById('auth-view').style.display = 'block';
-                    document.getElementById('connected-view').style.display = 'none';
+        badge.innerText =
+            data.status.replace('_', ' ').toUpperCase();
 
-                    if (data.qr) {
-                        const img = document.getElementById('qr-image');
-                        img.src = data.qr;
-                        img.style.display = 'block';
-                        document.getElementById('qr-placeholder').style.display = 'none';
-                    }
+        document.getElementById('debug-text').innerText =
+            data.lastLog;
+
+        const authView = document.getElementById('auth-view');
+        const connectedView =
+            document.getElementById('connected-view');
+
+        if (data.status === 'connected') {
+
+            authView.classList.add('hidden');
+            connectedView.classList.remove('hidden');
+
+        } else {
+
+            authView.classList.remove('hidden');
+            connectedView.classList.add('hidden');
+
+            const img = document.getElementById('qr-image');
+            const placeholder =
+                document.getElementById('qr-placeholder');
+
+            if (data.qr) {
+
+                if (previousQR !== data.qr) {
+
+                    img.src = data.qr;
+                    previousQR = data.qr;
+
                 }
-            } catch (err) {
-                console.error('Polling error:', err);
+
+                img.classList.remove('hidden');
+                placeholder.classList.add('hidden');
+
+            } else {
+
+                img.classList.add('hidden');
+                placeholder.classList.remove('hidden');
+
             }
+
         }
 
-        async function requestPairingCode() {
-            const input = document.getElementById('phone-input');
-            const phone = input.value.replace(/[^0-9]/g, '');
-            const btn = document.getElementById('btn-generate-code');
+    } catch (error) {
 
-            if (!phone || phone.length < 9) {
-                alert('Please enter a phone number with country code (e.g. 15551234567).');
-                return;
-            }
+        document.getElementById('debug-text').innerText =
+            'Dashboard connection error: ' + error.message;
 
-            btn.innerText = 'Requesting code...';
-            btn.disabled = true;
+    }
 
-            try {
-                const res = await fetch('/api/request-code?phone=' + encodeURIComponent(phone));
-                const data = await res.json();
+}
 
-                if (data.success && data.code) {
-                    document.getElementById('pairing-code-text').innerText = data.code;
-                    document.getElementById('pairing-result').style.display = 'block';
-                } else {
-                    alert('Error: ' + (data.error || 'Failed to request code. Please use QR Code instead.'));
-                }
-            } catch (e) {
-                alert('Network connection error.');
-            } finally {
-                btn.innerText = 'Generate 8-Digit Code';
-                btn.disabled = false;
-            }
+async function resetSession() {
+
+    if (!confirm(
+        'Are you sure? This will unlink the current WhatsApp session.'
+    )) return;
+
+    try {
+
+        document.getElementById('debug-text').innerText =
+            'Resetting session...';
+
+        const response = await fetch('/api/reset', {
+            method: 'POST'
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.error || 'Reset failed');
         }
 
-        async function forceResetSession() {
-            if (confirm('Clear login data and generate a brand new QR code?')) {
-                document.getElementById('debug-text').innerText = 'Resetting session...';
-                await fetch('/api/reset', { method: 'POST' });
-                setTimeout(() => location.reload(), 1500);
-            }
-        }
+        previousQR = '';
 
-        setInterval(pollStatus, 3000);
         pollStatus();
-    </script>
+
+    } catch (error) {
+
+        alert(error.message);
+
+    }
+
+}
+
+setInterval(pollStatus, 2500);
+
+pollStatus();
+
+</script>
+
 </body>
-</html>
-    `);
+</html>`);
 });
 
 // ==========================================
-// 2. Control APIs
+// 4. STATUS API
 // ==========================================
 
 app.get('/api/status', (req, res) => {
+
+    res.set('Cache-Control', 'no-store');
+
     res.json({
         status: connectionState,
         qr: currentQR,
-        lastLog: lastLog
+        lastLog
     });
-});
 
-app.get('/api/request-code', async (req, res) => {
-    const rawPhone = req.query.phone || '';
-    const cleanPhone = rawPhone.replace(/[^0-9]/g, '');
-
-    if (!cleanPhone || cleanPhone.length < 9) {
-        return res.status(400).json({ success: false, error: 'Include country code without + or spaces.' });
-    }
-
-    if (!sock) {
-        return res.status(503).json({ success: false, error: 'Connection starting. Please try in 5 seconds.' });
-    }
-
-    try {
-        const code = await sock.requestPairingCode(cleanPhone);
-        lastLog = `Pairing code generated for ${cleanPhone}`;
-        return res.json({ success: true, code });
-    } catch (err) {
-        lastLog = `Pairing error: ${err.message}`;
-        return res.status(500).json({ success: false, error: err.message });
-    }
-});
-
-app.post('/api/reset', async (req, res) => {
-    try {
-        lastLog = "Resetting session...";
-        currentQR = "";
-        connectionState = "initializing";
-
-        // Gracefully kill previous socket
-        if (sock) {
-            try { sock.end(undefined); } catch (e) {}
-            sock = null;
-        }
-
-        // Clean directory
-        if (fs.existsSync('session_auth')) {
-            fs.rmSync('session_auth', { recursive: true, force: true });
-        }
-
-        setTimeout(() => initWhatsApp(), 1000);
-        res.json({ success: true });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
-    }
 });
 
 // ==========================================
-// 3. Core WhatsApp Connection Engine
+// 5. WHATSAPP CONNECTION ENGINE
 // ==========================================
+
 async function initWhatsApp() {
-    connectionState = 'initializing';
-    lastLog = "Connecting to WhatsApp network...";
 
-    // Safely terminate prior instance if running
-    if (sock) {
-        try { sock.end(undefined); } catch (e) {}
-        sock = null;
-    }
+    const generation = ++activeGeneration;
+
+    connectionState = 'initializing';
+    currentQR = '';
+
+    updateLog('Connecting to WhatsApp...');
 
     try {
-        const { state, saveCreds } = await useMultiFileAuthState('session_auth');
 
-        sock = makeWASocket({
+        const { state, saveCreds } =
+            await useMultiFileAuthState(AUTH_DIR);
+
+        // A reset may have happened while auth was loading.
+        if (generation !== activeGeneration) return;
+
+        const newSock = makeWASocket({
+
             auth: state,
-            logger: pino({ level: 'silent' }),
-            browser: ['Desktop', 'Chrome', '124.0.0.0'],
+
+            logger: pino({
+                level: 'warn'
+            }),
+
+            browser: [
+                'Chrome',
+                'Linux',
+                '10.0.0'
+            ],
+
             printQRInTerminal: false,
+
             connectTimeoutMs: 60000,
-            defaultQueryTimeoutMs: 60000
+
+            defaultQueryTimeoutMs: 60000,
+
+            keepAliveIntervalMs: 15000,
+
+            retryRequestDelayMs: 2000
+
         });
 
-        sock.ev.on('connection.update', async (update) => {
-            const { connection, lastDisconnect, qr } = update;
+        sock = newSock;
+
+        newSock.ev.on('creds.update', async () => {
+
+            try {
+                await saveCreds();
+            } catch (error) {
+                updateLog('Credential save error: ' + error.message);
+            }
+
+        });
+
+        // CONNECTION EVENTS
+
+        newSock.ev.on('connection.update', async (update) => {
+
+            if (generation !== activeGeneration) return;
+
+            const {
+                connection,
+                lastDisconnect,
+                qr
+            } = update;
 
             if (qr) {
-                currentQR = await QRCode.toDataURL(qr);
-                connectionState = 'waiting_auth';
-                lastLog = "Fresh QR ready to scan!";
-                console.log('>>> Fresh QR Code generated successfully.');
+
+                try {
+
+                    updateLog('QR received. Converting to image...');
+
+                    const dataURL = await QRCode.toDataURL(qr, {
+                        errorCorrectionLevel: 'M',
+                        margin: 2,
+                        width: 300
+                    });
+
+                    if (generation !== activeGeneration) return;
+
+                    currentQR = dataURL;
+                    connectionState = 'waiting_auth';
+
+                    updateLog('QR successfully generated. Scan it now.');
+
+                } catch (error) {
+
+                    updateLog('QR conversion error: ' + error.message);
+
+                }
+
+            }
+
+            if (connection === 'open') {
+
+                connectionState = 'connected';
+                currentQR = '';
+
+                updateLog('WhatsApp successfully connected!');
+
             }
 
             if (connection === 'close') {
-                const statusCode = lastDisconnect?.error?.output?.statusCode;
-                const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
-                lastLog = `Disconnected (code ${statusCode}). Reconnecting: ${shouldReconnect}`;
-                console.log(lastLog);
+                if (generation !== activeGeneration) return;
 
+                const statusCode =
+                    lastDisconnect?.error?.output?.statusCode;
+
+                const loggedOut =
+                    statusCode === DisconnectReason.loggedOut;
+
+                sock = null;
+                currentQR = '';
                 connectionState = 'initializing';
-                currentQR = '';
 
-                if (shouldReconnect) {
-                    setTimeout(() => initWhatsApp(), 4000);
-                } else {
-                    if (fs.existsSync('session_auth')) {
-                        fs.rmSync('session_auth', { recursive: true, force: true });
+                updateLog(
+                    `Connection closed. Code: ${statusCode}. Reconnecting...`
+                );
+
+                if (loggedOut) {
+
+                    try {
+
+                        fs.rmSync(AUTH_DIR, {
+                            recursive: true,
+                            force: true
+                        });
+
+                    } catch (error) {
+
+                        updateLog('Auth cleanup error: ' + error.message);
+
                     }
-                    setTimeout(() => initWhatsApp(), 2000);
+
                 }
-            } else if (connection === 'open') {
-                connectionState = 'connected';
-                currentQR = '';
-                lastLog = "WhatsApp linked and live!";
-                console.log('>>> WHATSAPP CONNECTED AND ONLINE! <<<');
+
+                setTimeout(() => {
+
+                    if (generation === activeGeneration) {
+                        initWhatsApp();
+                    }
+
+                }, loggedOut ? 2000 : 5000);
+
             }
+
         });
 
-        sock.ev.on('creds.update', saveCreds);
+        // INCOMING MESSAGES
 
-        // Auto-reply listener
-        sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        newSock.ev.on('messages.upsert', async ({ messages, type }) => {
+
+            if (generation !== activeGeneration) return;
+
             if (type !== 'notify') return;
-            const msg = messages[0];
 
-            if (!msg.message || msg.key.fromMe) return;
+            for (const message of messages) {
 
-            const senderJid = msg.key.remoteJid;
-            const text = msg.message.conversation || msg.message.extendedTextMessage?.text;
+                if (generation !== activeGeneration) return;
 
-            if (!text) return;
-            await handleIncomingMessage(senderJid, text);
-        });
+                try {
 
-    } catch (err) {
-        lastLog = `Init Error: ${err.message}`;
-        console.error(lastLog);
-        connectionState = 'initializing';
-        setTimeout(() => initWhatsApp(), 5000);
-    }
-}
+                    await handleIncomingMessage(message);
 
-// ==========================================
-// 4. Message Intelligence & Reminders
-// ==========================================
-async function handleIncomingMessage(senderJid, text) {
-    // 1. Natural Language Reminders Matcher
-    const reminderMatch = text.match(/remind(?:\s+me)?(?:\s+in|\s+after)?\s+(\d+)\s*(min|minute|minutes|hour|hours)?\s*(?:to|that)?\s*(.*)/i);
-    
-    if (reminderMatch) {
-        const value = parseInt(reminderMatch[1], 10);
-        const unit = (reminderMatch[2] || 'minute').toLowerCase();
-        const content = reminderMatch[3] || 'your reminder';
+                } catch (error) {
 
-        const multiplier = unit.startsWith('hour') ? 60 * 60 * 1000 : 60 * 1000;
-        const triggerAt = new Date(Date.now() + value * multiplier);
+                    console.error(
+                        'Message processing error:',
+                        error.message
+                    );
 
-        reminderQueue.push({
-            targetJid: senderJid,
-            content: content.trim(),
-            triggerAt
-        });
+                }
 
-        if (sock && connectionState === 'connected') {
-            await sock.sendMessage(senderJid, { 
-                text: ` Got it! I will remind you to "${content.trim()}" in ${value} ${unit}.` 
-            });
-        }
-        return;
-    }
-
-    // 2. AI Auto-Reply Execution
-    if (openai && sock && connectionState === 'connected') {
-        try {
-            const ai = await openai.chat.completions.create({
-                model: 'gpt-4o-mini',
-                messages: [
-                    { 
-                        role: 'system', 
-                        content: 'You are an intelligent, friendly executive assistant on WhatsApp. Answer concisely and clearly (under 2 sentences).' 
-                    },
-                    { role: 'user', content: text }
-                ]
-            });
-
-            await sock.sendMessage(senderJid, { text: ai.choices[0].message.content });
-        } catch (err) {
-            console.error('OpenAI Error:', err.message);
-        }
-    }
-}
-
-// Background scheduler running with mutual-exclusion lock
-cron.schedule('*/15 * * * * *', async () => {
-    if (isSchedulerRunning || connectionState !== 'connected' || !sock) return;
-    isSchedulerRunning = true;
-
-    const now = new Date();
-    for (let i = reminderQueue.length - 1; i >= 0; i--) {
-        const item = reminderQueue[i];
-        if (now >= item.triggerAt) {
-            try {
-                await sock.sendMessage(item.targetJid, { text: `⏰ *REMINDER:* ${item.content}` });
-                reminderQueue.splice(i, 1);
-            } catch (e) {
-                console.error('Reminder dispatch error:', e.message);
             }
-        }
+
+        });
+
+    } catch (error) {
+
+        if (generation !== activeGeneration) return;
+
+        sock = null;
+        connectionState = 'initializing';
+
+        updateLog('Connection initialization error: ' + error.message);
+
+        setTimeout(() => {
+
+            if (generation === activeGeneration) {
+                initWhatsApp();
+            }
+
+        }, 7000);
+
     }
-    isSchedulerRunning = false;
+
+}
+
+// ==========================================
+// 6. SESSION RESET API
+// ==========================================
+
+app.post('/api/reset', async (req, res) => {
+
+    try {
+
+        updateLog('Resetting WhatsApp authentication...');
+
+        // Invalidate previous socket event handlers.
+        activeGeneration++;
+
+        currentQR = '';
+        connectionState = 'initializing';
+
+        const oldSock = sock;
+        sock = null;
+
+        if (oldSock) {
+
+            try {
+
+                oldSock.end(undefined);
+
+            } catch (error) {
+
+                console.error('Socket shutdown:', error.message);
+
+            }
+
+        }
+
+        fs.rmSync(AUTH_DIR, {
+            recursive: true,
+            force: true
+        });
+
+        updateLog('Old session removed. Starting fresh connection.');
+
+        res.json({
+            success: true,
+            message: 'Session reset. New QR will appear shortly.'
+        });
+
+        initWhatsApp();
+
+    } catch (error) {
+
+        updateLog('Reset error: ' + error.message);
+
+        res.status(500).json({
+            success: false,
+            error: error.message
+        });
+
+    }
+
 });
 
 // ==========================================
-// 5. Server Boot
+// 7. MESSAGE EXTRACTION
 // ==========================================
+
+function extractMessageText(message) {
+
+    let content = message.message;
+
+    // Unwrap supported WhatsApp message wrappers.
+    for (let i = 0; i < 5; i++) {
+
+        if (content?.ephemeralMessage?.message) {
+            content = content.ephemeralMessage.message;
+        } else if (content?.viewOnceMessage?.message) {
+            content = content.viewOnceMessage.message;
+        } else if (content?.viewOnceMessageV2?.message) {
+            content = content.viewOnceMessageV2.message;
+        } else {
+            break;
+        }
+
+    }
+
+    return (
+        content?.conversation ||
+        content?.extendedTextMessage?.text ||
+        content?.imageMessage?.caption ||
+        content?.videoMessage?.caption ||
+        content?.documentMessage?.caption ||
+        ''
+    ).trim();
+
+}
+
+// ==========================================
+// 8. MESSAGE INTELLIGENCE
+// ==========================================
+
+async function handleIncomingMessage(message) {
+
+    if (!message?.message || message.key?.fromMe) return;
+
+    const senderJid = message.key?.remoteJid;
+
+    if (!senderJid) return;
+
+    // Only respond to private conversations.
+    if (
+        senderJid.endsWith('@g.us') ||
+        senderJid === 'status@broadcast' ||
+        senderJid.endsWith('@newsletter')
+    ) return;
+
+    const messageID = message.key.id;
+
+    if (!messageID || processedMessages.has(messageID)) return;
+
+    processedMessages.add(messageID);
+
+    // Keep deduplication memory bounded.
+    if (processedMessages.size > 2000) {
+        const oldest = processedMessages.values().next().value;
+        processedMessages.delete(oldest);
+    }
+
+    const text = extractMessageText(message);
+
+    if (!text) return;
+
+    // Per-sender cooldown to prevent reply loops.
+    const lastMessage = senderCooldown.get(senderJid) || 0;
+
+    if (Date.now() - lastMessage < 3000) return;
+
+    senderCooldown.set(senderJid, Date.now());
+
+    updateLog('Incoming private message received.');
+
+    // ======================================
+    // NATURAL LANGUAGE REMINDERS
+    // ======================================
+
+    const reminderMatch = text.match(
+        /\bremind(?:\s+me)?\s+(?:in|after)\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)\s+(?:to\s+)?(.+)/i
+    );
+
+    if (reminderMatch) {
+
+        const value = Number(reminderMatch[1]);
+
+        const unit = reminderMatch[2].toLowerCase();
+
+        const content = reminderMatch[3].trim();
+
+        if (
+            !Number.isSafeInteger(value) ||
+            value < 1 ||
+            value > 10080 ||
+            !content
+        ) {
+
+            await sock.sendMessage(senderJid, {
+                text: 'Please provide a valid reminder between 1 minute and 7 days.'
+            });
+
+            return;
+
+        }
+
+        const multiplier =
+            unit.startsWith('hour') || unit.startsWith('hr')
+                ? 3600000
+                : 60000;
+
+        const triggerAt = Date.now() + value * multiplier;
+
+        reminderQueue.push({
+
+            id: `${Date.now()}-${Math.random()}`,
+
+            targetJid: senderJid,
+
+            content,
+
+            triggerAt
+
+        });
+
+        saveReminders();
+
+        await sock.sendMessage(senderJid, {
+
+            text: `Reminder saved! I will remind you to "${content}" in ${value} ${unit}.`
+
+        });
+
+        updateLog('New reminder saved.');
+
+        return;
+
+    }
+
+    // ======================================
+    // OPENAI AUTO REPLY
+    // ======================================
+
+    if (!openai) return;
+
+    if (!sock || connectionState !== 'connected') return;
+
+    try {
+
+        const response = await openai.chat.completions.create({
+
+            model: 'gpt-4o-mini',
+
+            messages: [
+
+                {
+                    role: 'system',
+
+                    content:
+                        'You are a friendly and intelligent WhatsApp assistant. Answer clearly, naturally and concisely. Usually use fewer than 3 sentences. Never claim to have performed an action unless it was actually performed.'
+                },
+
+                {
+                    role: 'user',
+
+                    content: text.slice(0, 4000)
+
+                }
+
+            ],
+
+            max_tokens: 180,
+
+            temperature: 0.7
+
+        });
+
+        const reply =
+            response.choices?.[0]?.message?.content?.trim();
+
+        if (reply && sock && connectionState === 'connected') {
+
+            await sock.sendMessage(senderJid, {
+                text: reply.slice(0, 3000)
+            });
+
+            updateLog('AI response successfully sent.');
+
+        }
+
+    } catch (error) {
+
+        console.error('OpenAI error:', error.message);
+
+        updateLog('AI response error: ' + error.message);
+
+    }
+
+}
+
+// ==========================================
+// 9. REMINDER SCHEDULER
+// ==========================================
+
+cron.schedule('*/10 * * * * *', async () => {
+
+    if (
+        isSchedulerRunning ||
+        connectionState !== 'connected' ||
+        !sock
+    ) return;
+
+    isSchedulerRunning = true;
+
+    try {
+
+        const now = Date.now();
+
+        for (let i = reminderQueue.length - 1; i >= 0; i--) {
+
+            const item = reminderQueue[i];
+
+            if (now >= item.triggerAt) {
+
+                try {
+
+                    await sock.sendMessage(item.targetJid, {
+
+                        text: `⏰ REMINDER\n\n${item.content}`
+
+                    });
+
+                    reminderQueue.splice(i, 1);
+
+                    saveReminders();
+
+                    updateLog('Reminder successfully delivered.');
+
+                } catch (error) {
+
+                    console.error(
+                        'Reminder delivery error:',
+                        error.message
+                    );
+
+                }
+
+            }
+
+        }
+
+    } finally {
+
+        isSchedulerRunning = false;
+
+    }
+
+});
+
+// ==========================================
+// 10. SERVER START
+// ==========================================
+
 app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server actively running on port ${PORT}`);
+
+    console.log('================================');
+    console.log('WhatsApp AI Assistant Started');
+    console.log(`Port: ${PORT}`);
+    console.log('================================');
+
     initWhatsApp();
+
 });
