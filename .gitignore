@@ -1,0 +1,5 @@
+node_modules/
+.env
+session_auth/
+reminders.json
+reminders.json.tmp
