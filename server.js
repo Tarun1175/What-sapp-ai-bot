@@ -51,6 +51,12 @@ function updateLog(msg) {
     console.log(`[TUTOR BOT] ${msg}`);
 }
 
+// Generate Day Options for Select dropdown safely
+let dayOptions = '';
+for (let i = 1; i <= 31; i++) {
+    dayOptions += `<option value="${i}">${i}th of every month</option>`;
+}
+
 // ==========================================
 // 1. TUTOR FEE MANAGEMENT WEB DASHBOARD
 // ==========================================
@@ -60,7 +66,7 @@ app.get('/', (req, res) => {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
-    <title>Tutor Fee Reminders & WhatsApp Manager</title>
+    <title>Tutor Fee Reminders</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 15px; }
@@ -69,7 +75,6 @@ app.get('/', (req, res) => {
         h1 { color: #38bdf8; font-size: 22px; }
         p.subtitle { color: #94a3b8; font-size: 13px; margin-top: 4px; }
         
-        /* Navigation Tabs */
         .nav-tabs { display: flex; gap: 8px; margin-bottom: 20px; background: #1e293b; padding: 6px; border-radius: 12px; }
         .nav-btn { flex: 1; padding: 12px; background: transparent; border: none; color: #94a3b8; font-weight: 600; border-radius: 8px; cursor: pointer; font-size: 13px; }
         .nav-btn.active { background: #0284c7; color: white; }
@@ -79,7 +84,6 @@ app.get('/', (req, res) => {
         .panel { display: none; }
         .panel.active { display: block; }
 
-        /* Approval Cards */
         .approval-card { background: #0f172a; border: 1px solid #f59e0b; border-radius: 10px; padding: 16px; margin-bottom: 15px; }
         .approval-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
         .student-name { font-weight: bold; font-size: 16px; color: #f8fafc; }
@@ -88,9 +92,7 @@ app.get('/', (req, res) => {
         .btn-group { display: flex; gap: 8px; }
         .btn-approve { flex: 2; background: #059669; color: white; border: none; padding: 10px; border-radius: 8px; font-weight: bold; cursor: pointer; }
         .btn-paid { flex: 1; background: #3b82f6; color: white; border: none; padding: 10px; border-radius: 8px; font-weight: 600; cursor: pointer; }
-        .btn-skip { background: #475569; color: white; border: none; padding: 10px 14px; border-radius: 8px; cursor: pointer; }
 
-        /* Student Sheet / Table */
         .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 15px; }
         input, select { width: 100%; padding: 11px; background: #0f172a; border: 1px solid #334155; border-radius: 8px; color: white; font-size: 13px; }
         .btn-primary { width: 100%; padding: 12px; background: #0284c7; color: white; border: none; border-radius: 8px; font-weight: bold; cursor: pointer; }
@@ -104,7 +106,6 @@ app.get('/', (req, res) => {
         .status-sent { background: #1e3a8a; color: #60a5fa; }
         .btn-delete { color: #ef4444; background: none; border: none; cursor: pointer; font-size: 14px; }
 
-        /* Connection Section */
         .qr-box { background: white; padding: 10px; border-radius: 10px; display: inline-block; margin: 15px 0; }
         .qr-box img { width: 220px; height: 220px; display: block; }
         .code-display { font-size: 28px; font-weight: bold; letter-spacing: 5px; color: #38bdf8; background: #0f172a; border: 2px dashed #0284c7; padding: 12px; border-radius: 8px; margin: 10px 0; }
@@ -135,7 +136,7 @@ app.get('/', (req, res) => {
             </div>
         </div>
 
-        <!-- 2. STUDENTS SPREADSHEET PANEL -->
+        <!-- 2. STUDENTS LIST PANEL -->
         <div id="panel-students" class="panel">
             <div class="card">
                 <h3 style="margin-bottom: 15px; font-size: 15px; color: #38bdf8;">Add New Student</h3>
@@ -145,7 +146,7 @@ app.get('/', (req, res) => {
                     <input type="number" id="stu-amount" placeholder="Fee Amount (e.g. 150)" />
                     <select id="stu-day">
                         <option value="">Due Day of Every Month</option>
-                        ${Array.from({length: 31}, (_, i) => `<option value="${i+1}">${i+1}th of every month</option>`).join('')}
+                        ${dayOptions}
                     </select>
                 </div>
                 <button class="btn-primary" onclick="addStudent()">+ Save Student to List</button>
@@ -164,9 +165,7 @@ app.get('/', (req, res) => {
                             <th></th>
                         </tr>
                     </thead>
-                    <tbody id="students-table-body">
-                        <!-- Populated dynamically -->
-                    </tbody>
+                    <tbody id="students-table-body"></tbody>
                 </table>
             </div>
         </div>
@@ -205,14 +204,9 @@ app.get('/', (req, res) => {
     </div>
 
     <script>
-        // Request Web Browser Notification Permission
-        if ("Notification" in window && Notification.permission !== "granted") {
-            Notification.requestPermission();
-        }
-
         function switchTab(name) {
-            document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-            document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+            document.querySelectorAll('.nav-btn').forEach(function(b) { b.classList.remove('active'); });
+            document.querySelectorAll('.panel').forEach(function(p) { p.classList.remove('active'); });
             
             event.target.classList.add('active');
             document.getElementById('panel-' + name).classList.add('active');
@@ -221,49 +215,44 @@ app.get('/', (req, res) => {
             if (name === 'students') loadStudents();
         }
 
-        // 1. Load Approvals Queue
         async function loadApprovals() {
-            const res = await fetch('/api/approvals');
-            const list = await res.json();
-            const container = document.getElementById('approvals-container');
-            const badge = document.getElementById('approval-badge');
+            try {
+                const res = await fetch('/api/approvals');
+                const list = await res.json();
+                const container = document.getElementById('approvals-container');
+                const badge = document.getElementById('approval-badge');
 
-            if (list.length > 0) {
-                badge.innerText = list.length;
-                badge.style.display = 'inline-block';
+                if (list.length > 0) {
+                    badge.innerText = list.length;
+                    badge.style.display = 'inline-block';
 
-                // Send browser notification if permission granted
-                if (Notification.permission === "granted") {
-                    new Notification("Fee Reminders Pending!", {
-                        body: list.length + " student(s) have tuition fees due. Tap to approve.",
-                        icon: "https://cdn-icons-png.flaticon.com/512/888/888879.png"
-                    });
+                    var html = '';
+                    for (var i = 0; i < list.length; i++) {
+                        var item = list[i];
+                        html += '<div class="approval-card" id="card-' + item.id + '">' +
+                            '<div class="approval-header">' +
+                                '<span class="student-name">' + item.name + '</span>' +
+                                '<span class="fee-tag">$' + item.amount + ' DUE</span>' +
+                            '</div>' +
+                            '<p style="font-size:12px; color:#94a3b8;">WhatsApp: ' + item.phone + '</p>' +
+                            '<textarea class="msg-preview" id="msg-' + item.id + '">' + item.draftMessage + '</textarea>' +
+                            '<div class="btn-group">' +
+                                '<button class="btn-approve" onclick="approveAndSend(\\'' + item.id + '\\')">✓ Approve & Send WhatsApp</button>' +
+                                '<button class="btn-paid" onclick="markPaid(\\'' + item.id + '\\')">Mark Paid</button>' +
+                            '</div>' +
+                        '</div>';
+                    }
+                    container.innerHTML = html;
+                } else {
+                    badge.style.display = 'none';
+                    container.innerHTML = '<div class="card" style="text-align:center; color:#94a3b8; padding:30px 0;"><h3 style="color:#34d399; margin-bottom:8px;">✓ All Caught Up!</h3><p style="font-size:13px;">No pending fee reminders waiting for approval right now.</p></div>';
                 }
-
-                container.innerHTML = list.map(item => `
-                    <div class="approval-card" id="card-\${item.id}">
-                        <div class="approval-header">
-                            <span class="student-name">\${item.name}</span>
-                            <span class="fee-tag">$\${item.amount} DUE</span>
-                        </div>
-                        <p style="font-size:12px; color:#94a3b8;">WhatsApp: \${item.phone}</p>
-                        <textarea class="msg-preview" id="msg-\${item.id}">\${item.draftMessage}</textarea>
-                        <div class="btn-group">
-                            <button class="btn-approve" onclick="approveAndSend('\${item.id}')">✓ Approve & Send WhatsApp</button>
-                            <button class="btn-paid" onclick="markPaid('\${item.id}')">Mark Paid</button>
-                            <button class="btn-skip" onclick="skipApproval('\${item.id}')">Snooze</button>
-                        </div>
-                    </div>
-                `).join('');
-            } else {
-                badge.style.display = 'none';
-                container.innerHTML = '<div class="card" style="text-align:center; color:#94a3b8; padding:30px 0;"><h3 style="color:#34d399; margin-bottom:8px;">✓ All Caught Up!</h3><p style="font-size:13px;">No pending fee reminders waiting for approval right now.</p></div>';
-            }
+            } catch(e) {}
         }
 
         async function approveAndSend(id) {
             const btn = event.target;
-            btn.innerText = 'Sending message...';
+            btn.innerText = 'Sending...';
             btn.disabled = true;
 
             const customText = document.getElementById('msg-' + id).value;
@@ -271,13 +260,14 @@ app.get('/', (req, res) => {
             const res = await fetch('/api/approve-reminder', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id, message: customText })
+                body: JSON.stringify({ id: id, message: customText })
             });
 
             const data = await res.json();
             if (data.success) {
-                document.getElementById('card-' + id).remove();
-                alert('✅ Reminder delivered to student via WhatsApp!');
+                var el = document.getElementById('card-' + id);
+                if (el) el.remove();
+                alert('✅ Reminder sent to student via WhatsApp!');
                 loadApprovals();
             } else {
                 alert('Error: ' + data.error);
@@ -288,30 +278,31 @@ app.get('/', (req, res) => {
 
         async function markPaid(id) {
             await fetch('/api/mark-paid/' + id, { method: 'POST' });
-            document.getElementById('card-' + id).remove();
+            var el = document.getElementById('card-' + id);
+            if (el) el.remove();
             loadApprovals();
         }
 
-        function skipApproval(id) {
-            document.getElementById('card-' + id).remove();
-        }
-
-        // 2. Load Students
         async function loadStudents() {
-            const res = await fetch('/api/students');
-            const students = await res.json();
-            const body = document.getElementById('students-table-body');
+            try {
+                const res = await fetch('/api/students');
+                const students = await res.json();
+                const body = document.getElementById('students-table-body');
 
-            body.innerHTML = students.map(s => `
-                <tr>
-                    <td><b>\${s.name}</b></td>
-                    <td>\${s.phone}</td>
-                    <td>$\${s.amount}</td>
-                    <td>\${s.dueDay}th of month</td>
-                    <td><span class="status-pill status-\${s.status || 'due'}">\${(s.status || 'due').toUpperCase()}</span></td>
-                    <td><button class="btn-delete" onclick="deleteStudent('\${s.id}')">✕</button></td>
-                </tr>
-            `).join('');
+                var html = '';
+                for (var i = 0; i < students.length; i++) {
+                    var s = students[i];
+                    html += '<tr>' +
+                        '<td><b>' + s.name + '</b></td>' +
+                        '<td>' + s.phone + '</td>' +
+                        '<td>$' + s.amount + '</td>' +
+                        '<td>' + s.dueDay + 'th of month</td>' +
+                        '<td><span class="status-pill status-' + (s.status || 'due') + '">' + (s.status || 'due').toUpperCase() + '</span></td>' +
+                        '<td><button class="btn-delete" onclick="deleteStudent(\\'' + s.id + '\\')">✕</button></td>' +
+                    '</tr>';
+                }
+                body.innerHTML = html;
+            } catch(e) {}
         }
 
         async function addStudent() {
@@ -328,7 +319,7 @@ app.get('/', (req, res) => {
             await fetch('/api/students', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ name, phone, amount, dueDay: parseInt(dueDay) })
+                body: JSON.stringify({ name: name, phone: phone, amount: amount, dueDay: parseInt(dueDay) })
             });
 
             document.getElementById('stu-name').value = '';
@@ -342,12 +333,11 @@ app.get('/', (req, res) => {
         }
 
         async function deleteStudent(id) {
-            if (!confirm('Remove this student from the list?')) return;
+            if (!confirm('Remove this student?')) return;
             await fetch('/api/students/' + id, { method: 'DELETE' });
             loadStudents();
         }
 
-        // 3. WhatsApp Status & Pairing
         async function pollStatus() {
             try {
                 const res = await fetch('/api/status');
@@ -398,14 +388,12 @@ app.get('/', (req, res) => {
 // 2. BACKEND API ENDPOINTS
 // ==========================================
 
-// Get Pending Approvals (Students due today or overdue who haven't paid)
 app.get('/api/approvals', (req, res) => {
     const today = new Date().getDate();
     const currentMonthKey = `${new Date().getFullYear()}-${new Date().getMonth() + 1}`;
 
     const pending = students
         .filter(s => {
-            // Check if due day is today or overdue, and not paid this month
             const isDue = (today >= s.dueDay);
             const notPaid = (s.lastPaidMonth !== currentMonthKey);
             return isDue && notPaid && s.status !== 'sent';
@@ -421,7 +409,6 @@ app.get('/api/approvals', (req, res) => {
     res.json(pending);
 });
 
-// Tutor Clicks "Approve & Send"
 app.post('/api/approve-reminder', async (req, res) => {
     const { id, message } = req.body;
     const student = students.find(s => s.id === id);
@@ -450,7 +437,6 @@ app.post('/api/approve-reminder', async (req, res) => {
     }
 });
 
-// Tutor Clicks "Mark Paid"
 app.post('/api/mark-paid/:id', (req, res) => {
     const currentMonthKey = `${new Date().getFullYear()}-${new Date().getMonth() + 1}`;
     const student = students.find(s => s.id === req.params.id);
@@ -463,7 +449,6 @@ app.post('/api/mark-paid/:id', (req, res) => {
     res.json({ success: true });
 });
 
-// Student Management
 app.get('/api/students', (req, res) => res.json(students));
 
 app.post('/api/students', (req, res) => {
@@ -488,7 +473,6 @@ app.delete('/api/students/:id', (req, res) => {
     res.json({ success: true });
 });
 
-// WhatsApp Engine Status & Pairing APIs
 app.get('/api/status', (req, res) => {
     res.json({ status: connectionState, qr: currentQR, lastLog });
 });
