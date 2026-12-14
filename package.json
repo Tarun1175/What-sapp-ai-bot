@@ -1,22 +1,19 @@
-
 {
   "name": "whatsapp-ai-assistant",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "type": "module",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
-  "engines": {
-    "node": ">=20"
-  },
   "dependencies": {
-    "@whiskeysockets/baileys": "latest",
-    "express": "latest",
-    "express-basic-auth": "latest",
-    "pino": "latest",
-    "node-cron": "latest",
-    "openai": "latest",
-    "dotenv": "latest",
-    "qrcode": "latest"
+    "@whiskeysockets/baileys": "^6.6.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-basic-auth": "^1.2.1",
+    "node-cron": "^3.0.3",
+    "openai": "^4.33.0",
+    "pino": "^8.19.0",
+    "qrcode": "^1.5.3"
   }
 }
