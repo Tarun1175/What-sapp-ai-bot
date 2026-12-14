@@ -1,5 +1,28 @@
+
+# Dependencies
 node_modules/
+package-lock.json
+
+# Environment Variables & Secrets
 .env
+.env.local
+.env.*.local
+
+# WhatsApp Session Files (CRITICAL: Do not upload credentials to GitHub!)
 session_auth/
+baileys_auth/
+auth_session/
+*.tmp
+
+# Dynamic Data (Reminders queue)
 reminders.json
 reminders.json.tmp
+
+# Logs & System Files
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pino.log
+*.log
+.DS_Store
+Thumbs.db
