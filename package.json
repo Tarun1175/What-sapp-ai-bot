@@ -8,5 +8,15 @@
   },
   "engines": {
     "node": ">=20"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "latest",
+    "express": "latest",
+    "express-basic-auth": "latest",
+    "pino": "latest",
+    "node-cron": "latest",
+    "openai": "latest",
+    "dotenv": "latest",
+    "qrcode": "latest"
   }
 }
