@@ -1,7 +1,8 @@
 import express from 'express';
 import makeWASocket, {
     useMultiFileAuthState,
-    DisconnectReason
+    DisconnectReason,
+    fetchLatestBaileysVersion
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import cron from 'node-cron';
@@ -14,14 +15,13 @@ import basicAuth from 'express-basic-auth';
 dotenv.config();
 
 // ==========================================
-// 1. CONFIGURATION & RESILIENT SETUP
+// 1. CONFIGURATION
 // ==========================================
 const app = express();
 const PORT = process.env.PORT || 8080;
 const AUTH_DIR = 'session_auth';
 const REMINDER_FILE = 'reminders.json';
 
-// Safe fallbacks prevent fatal application exits if env vars are unset
 const DASHBOARD_USER = process.env.DASHBOARD_USER || 'admin';
 const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || 'admin123';
 
@@ -31,28 +31,25 @@ const openai = process.env.OPENAI_API_KEY
 
 app.use(express.json({ limit: '20kb' }));
 
-// Protect dashboard and operational APIs
+// Basic Auth Security Lock
 app.use(basicAuth({
-    users: {
-        [DASHBOARD_USER]: DASHBOARD_PASSWORD
-    },
+    users: { [DASHBOARD_USER]: DASHBOARD_PASSWORD },
     challenge: true
 }));
 
 // ==========================================
-// 2. APPLICATION STATE
+// 2. STATE MANAGEMENT
 // ==========================================
 let sock = null;
 let currentQR = '';
 let connectionState = 'initializing'; // 'initializing' | 'waiting_auth' | 'connected'
-let lastLog = 'Starting server...';
+let lastLog = 'Starting server engine...';
 let activeGeneration = 0;
 let isSchedulerRunning = false;
 const processedMessages = new Set();
 const senderCooldown = new Map();
 let reminderQueue = [];
 
-// Load existing reminders safely
 if (fs.existsSync(REMINDER_FILE)) {
     try {
         reminderQueue = JSON.parse(fs.readFileSync(REMINDER_FILE, 'utf8'));
@@ -62,7 +59,6 @@ if (fs.existsSync(REMINDER_FILE)) {
     }
 }
 
-// Atomic file writing to prevent data corruption
 function saveReminders() {
     const tempFile = `${REMINDER_FILE}.tmp`;
     fs.writeFileSync(tempFile, JSON.stringify(reminderQueue, null, 2));
@@ -75,7 +71,7 @@ function updateLog(message) {
 }
 
 // ==========================================
-// 3. SECURED DASHBOARD UI
+// 3. SECURED DASHBOARD UI (QR + PAIR CODE)
 // ==========================================
 app.get('/', (req, res) => {
     res.send(`<!DOCTYPE html>
@@ -119,58 +115,48 @@ h1 { color: #38bdf8; font-size: 22px; margin-bottom: 15px; }
 .connected { background: #065f46; color: #34d399; }
 .waiting_auth { background: #1e3a8a; color: #60a5fa; }
 .initializing { background: #78350f; color: #fbbf24; }
+.tabs { display: flex; gap: 8px; margin-bottom: 15px; }
+.tab-btn {
+    flex: 1; padding: 12px; background: #0f172a; border: 1px solid #334155;
+    color: #94a3b8; border-radius: 8px; font-weight: 600; cursor: pointer;
+}
+.tab-btn.active { background: #38bdf8; color: #0f172a; border-color: #38bdf8; }
+.tab-content { display: none; text-align: center; }
+.tab-content.active { display: block; }
 .qr-wrapper {
-    background: white;
-    padding: 12px;
-    border-radius: 12px;
-    display: inline-block;
-    margin: 15px 0;
-    min-width: 250px;
-    min-height: 250px;
+    background: white; padding: 12px; border-radius: 12px;
+    display: inline-block; margin: 10px 0; min-width: 250px; min-height: 250px;
 }
 .qr-wrapper img { width: 230px; height: 230px; display: block; }
 #qr-placeholder {
-    color: #111827;
-    width: 230px;
-    height: 230px;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    font-size: 13px;
-    font-weight: 600;
+    color: #111827; width: 230px; height: 230px; display: flex;
+    justify-content: center; align-items: center; font-size: 13px; font-weight: 600;
+}
+input[type="tel"] {
+    width: 100%; padding: 14px; background: #0f172a; border: 1px solid #334155;
+    border-radius: 8px; color: white; font-size: 16px; margin: 10px 0;
+}
+.action-btn {
+    width: 100%; padding: 14px; background: #0284c7; color: white; border: none;
+    border-radius: 8px; font-weight: bold; font-size: 15px; cursor: pointer;
+}
+.action-btn:disabled { background: #475569; }
+.code-display {
+    font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #38bdf8;
+    background: #0f172a; border: 2px dashed #0284c7; padding: 16px; border-radius: 8px; margin: 15px 0;
 }
 .instructions {
-    background: #0f172a;
-    color: #94a3b8;
-    padding: 15px;
-    border-radius: 10px;
-    font-size: 13px;
-    line-height: 1.8;
-    text-align: left;
-    margin-top: 15px;
+    background: #0f172a; color: #94a3b8; padding: 15px; border-radius: 10px;
+    font-size: 13px; line-height: 1.8; text-align: left; margin-top: 15px;
 }
 .debug {
-    margin-top: 20px;
-    padding: 12px;
-    background: #090d16;
-    border-radius: 8px;
-    font-size: 12px;
-    color: #94a3b8;
-    text-align: left;
-    overflow-wrap: anywhere;
-    font-family: monospace;
+    margin-top: 20px; padding: 12px; background: #090d16; border-radius: 8px;
+    font-size: 12px; color: #94a3b8; text-align: left; font-family: monospace; overflow-wrap: anywhere;
 }
-button {
-    width: 100%;
-    padding: 13px;
-    border: none;
-    border-radius: 8px;
-    font-weight: bold;
-    font-size: 14px;
-    cursor: pointer;
-    margin-top: 15px;
+.reset-btn {
+    width: 100%; padding: 12px; background: transparent; border: 1px solid #ef4444;
+    color: #ef4444; border-radius: 8px; font-size: 13px; font-weight: bold; cursor: pointer; margin-top: 15px;
 }
-.reset { background: transparent; border: 1px solid #ef4444; color: #ef4444; }
 .hidden { display: none !important; }
 #connected-view { padding: 30px 5px; color: #34d399; }
 #connected-view p { color: #94a3b8; margin-top: 12px; line-height: 1.6; font-size: 14px; }
@@ -180,39 +166,72 @@ button {
 <div class="container">
     <h1>WhatsApp AI Assistant</h1>
     <span id="status" class="badge initializing">INITIALIZING</span>
-    
+
     <div id="auth-view">
-        <div class="qr-wrapper">
-            <img id="qr-image" class="hidden" alt="WhatsApp QR Code">
-            <div id="qr-placeholder">Generating fresh QR code...</div>
+        <div class="tabs">
+            <button id="btn-tab-qr" class="tab-btn active" onclick="switchTab('qr')">Option 1: QR Code</button>
+            <button id="btn-tab-code" class="tab-btn" onclick="switchTab('code')">Option 2: Pair Code</button>
         </div>
-        <div class="instructions">
-            <b>Connect your WhatsApp:</b><br>
-            1. Open WhatsApp &gt; <b>Linked Devices</b><br>
-            2. Tap <b>Link a Device</b><br>
-            3. Point your camera at this QR code
+
+        <!-- TAB 1: QR CODE -->
+        <div id="tab-qr" class="tab-content active">
+            <div class="qr-wrapper">
+                <img id="qr-image" class="hidden" alt="WhatsApp QR Code">
+                <div id="qr-placeholder">Generating fresh QR code...</div>
+            </div>
+            <div class="instructions">
+                <b>To connect via QR:</b><br>
+                1. Open WhatsApp &gt; <b>Linked Devices</b><br>
+                2. Tap <b>Link a Device</b><br>
+                3. Point your phone at this screen
+            </div>
+        </div>
+
+        <!-- TAB 2: PAIRING CODE -->
+        <div id="tab-code" class="tab-content">
+            <input type="tel" id="phone-input" placeholder="e.g. 15551234567 (with country code)" />
+            <button id="btn-generate-code" class="action-btn" onclick="requestPairingCode()">Generate 8-Digit Code</button>
+
+            <div id="pairing-result" class="hidden">
+                <div class="code-display" id="pairing-code-text">----</div>
+                <div class="instructions">
+                    <b>To link on your phone:</b><br>
+                    1. Open WhatsApp &gt; <b>Linked Devices</b> &gt; <b>Link a Device</b><br>
+                    2. Tap <b>"Link with phone number instead"</b><br>
+                    3. Enter the 8-digit code shown above
+                </div>
+            </div>
         </div>
     </div>
 
+    <!-- CONNECTED VIEW -->
     <div id="connected-view" class="hidden">
         <h3>✓ WhatsApp Connected</h3>
-        <p>Your assistant is active online. Incoming private chats will receive automated responses and scheduled reminders.</p>
+        <p>Your bot is live. Incoming private messages will receive AI replies and scheduled reminders.</p>
     </div>
 
     <div class="debug">
         <b>Engine Status:</b> <span id="debug-text">Starting...</span>
     </div>
 
-    <button class="reset" onclick="resetSession()">Reset WhatsApp Session</button>
+    <button class="reset-btn" onclick="resetSession()">Reset WhatsApp Session</button>
 </div>
 
 <script>
 let previousQR = '';
+
+function switchTab(type) {
+    document.getElementById('btn-tab-qr').classList.toggle('active', type === 'qr');
+    document.getElementById('btn-tab-code').classList.toggle('active', type === 'code');
+    document.getElementById('tab-qr').classList.toggle('active', type === 'qr');
+    document.getElementById('tab-code').classList.toggle('active', type === 'code');
+}
+
 async function pollStatus() {
     try {
         const response = await fetch('/api/status', { cache: 'no-store' });
         if (!response.ok) throw new Error('Status request failed');
-        
+
         const data = await response.json();
         const badge = document.getElementById('status');
         badge.className = 'badge ' + data.status;
@@ -221,17 +240,17 @@ async function pollStatus() {
 
         const authView = document.getElementById('auth-view');
         const connectedView = document.getElementById('connected-view');
-        
+
         if (data.status === 'connected') {
             authView.classList.add('hidden');
             connectedView.classList.remove('hidden');
         } else {
             authView.classList.remove('hidden');
             connectedView.classList.add('hidden');
-            
+
             const img = document.getElementById('qr-image');
             const placeholder = document.getElementById('qr-placeholder');
-            
+
             if (data.qr) {
                 if (previousQR !== data.qr) {
                     img.src = data.qr;
@@ -249,8 +268,39 @@ async function pollStatus() {
     }
 }
 
+async function requestPairingCode() {
+    const input = document.getElementById('phone-input');
+    const phone = input.value.replace(/[^0-9]/g, '');
+    const btn = document.getElementById('btn-generate-code');
+
+    if (!phone || phone.length < 9) {
+        alert('Please enter a valid phone number with country code (e.g. 15551234567).');
+        return;
+    }
+
+    btn.innerText = 'Requesting code...';
+    btn.disabled = true;
+
+    try {
+        const res = await fetch('/api/request-code?phone=' + encodeURIComponent(phone));
+        const data = await res.json();
+
+        if (data.success && data.code) {
+            document.getElementById('pairing-code-text').innerText = data.code;
+            document.getElementById('pairing-result').classList.remove('hidden');
+        } else {
+            alert('Error: ' + (data.error || 'Failed to generate code. Please use the QR tab instead.'));
+        }
+    } catch (e) {
+        alert('Network error requesting code.');
+    } finally {
+        btn.innerText = 'Generate 8-Digit Code';
+        btn.disabled = false;
+    }
+}
+
 async function resetSession() {
-    if (!confirm('Are you sure? This will unlink the current WhatsApp session and generate a new QR.')) return;
+    if (!confirm('Are you sure? This will unlink WhatsApp and generate a fresh session.')) return;
     try {
         document.getElementById('debug-text').innerText = 'Resetting session...';
         const response = await fetch('/api/reset', { method: 'POST' });
@@ -271,7 +321,7 @@ pollStatus();
 });
 
 // ==========================================
-// 4. STATUS MONITORING API
+// 4. API ENDPOINTS
 // ==========================================
 app.get('/api/status', (req, res) => {
     res.set('Cache-Control', 'no-store');
@@ -282,6 +332,58 @@ app.get('/api/status', (req, res) => {
     });
 });
 
+app.get('/api/request-code', async (req, res) => {
+    const rawPhone = req.query.phone || '';
+    const cleanPhone = rawPhone.replace(/[^0-9]/g, '');
+
+    if (!cleanPhone || cleanPhone.length < 9) {
+        return res.status(400).json({ success: false, error: 'Phone number must include country code.' });
+    }
+
+    if (!sock) {
+        return res.status(503).json({ success: false, error: 'Connection engine initializing. Please wait 5 seconds.' });
+    }
+
+    if (connectionState === 'connected') {
+        return res.status(400).json({ success: false, error: 'Device is already connected.' });
+    }
+
+    try {
+        const code = await sock.requestPairingCode(cleanPhone);
+        updateLog(`Pairing code generated for ${cleanPhone}: ${code}`);
+        return res.json({ success: true, code });
+    } catch (err) {
+        updateLog(`Pairing code error: ${err.message}`);
+        return res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.post('/api/reset', async (req, res) => {
+    try {
+        updateLog('Resetting session upon request...');
+        activeGeneration++;
+        currentQR = '';
+        connectionState = 'initializing';
+
+        const oldSock = sock;
+        sock = null;
+        if (oldSock) {
+            try { oldSock.end(undefined); } catch (e) {}
+        }
+
+        if (fs.existsSync(AUTH_DIR)) {
+            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        }
+
+        updateLog('Session cleaned. Restarting WhatsApp socket...');
+        res.json({ success: true, message: 'Session reset complete.' });
+        initWhatsApp();
+    } catch (error) {
+        updateLog('Reset failed: ' + error.message);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
 // ==========================================
 // 5. CORE WHATSAPP ENGINE
 // ==========================================
@@ -289,17 +391,21 @@ async function initWhatsApp() {
     const generation = ++activeGeneration;
     connectionState = 'initializing';
     currentQR = '';
-    updateLog('Establishing connection to WhatsApp...');
+    updateLog('Checking WhatsApp protocol version...');
 
     try {
+        const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307] }));
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
         if (generation !== activeGeneration) return;
 
+        updateLog(`Connecting to WhatsApp Web (v${version.join('.')})...`);
+
         const newSock = makeWASocket({
+            version,
             auth: state,
             logger: pino({ level: 'silent' }),
-            browser: ['Desktop', 'Chrome', '124.0.0.0'],
+            browser: ['Mac OS', 'Safari', '17.4.1'],
             printQRInTerminal: false,
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
@@ -317,14 +423,13 @@ async function initWhatsApp() {
             }
         });
 
-        // Connection Lifecycle
         newSock.ev.on('connection.update', async (update) => {
             if (generation !== activeGeneration) return;
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
                 try {
-                    updateLog('QR code received. Rendering image...');
+                    updateLog('QR received. Converting to image...');
                     const dataURL = await QRCode.toDataURL(qr, {
                         errorCorrectionLevel: 'M',
                         margin: 2,
@@ -333,7 +438,7 @@ async function initWhatsApp() {
                     if (generation !== activeGeneration) return;
                     currentQR = dataURL;
                     connectionState = 'waiting_auth';
-                    updateLog('Fresh QR ready. Please scan.');
+                    updateLog('Fresh QR code ready. Please scan.');
                 } catch (error) {
                     updateLog('QR conversion error: ' + error.message);
                 }
@@ -371,7 +476,6 @@ async function initWhatsApp() {
             }
         });
 
-        // Inbound Messages Event
         newSock.ev.on('messages.upsert', async ({ messages, type }) => {
             if (generation !== activeGeneration || type !== 'notify') return;
             for (const message of messages) {
@@ -398,40 +502,7 @@ async function initWhatsApp() {
 }
 
 // ==========================================
-// 6. SESSION RESET ENDPOINT
-// ==========================================
-app.post('/api/reset', async (req, res) => {
-    try {
-        updateLog('Resetting session upon user request...');
-        activeGeneration++;
-        currentQR = '';
-        connectionState = 'initializing';
-
-        const oldSock = sock;
-        sock = null;
-        if (oldSock) {
-            try {
-                oldSock.end(undefined);
-            } catch (error) {
-                console.error('Socket termination error:', error.message);
-            }
-        }
-
-        if (fs.existsSync(AUTH_DIR)) {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        }
-
-        updateLog('Session cleaned. Generating fresh credentials...');
-        res.json({ success: true, message: 'Session reset complete.' });
-        initWhatsApp();
-    } catch (error) {
-        updateLog('Reset failed: ' + error.message);
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-// ==========================================
-// 7. MESSAGE EXTRACTION UTILITY
+// 6. MESSAGE HANDLING & REMINDERS
 // ==========================================
 function extractMessageText(message) {
     let content = message.message;
@@ -456,15 +527,11 @@ function extractMessageText(message) {
     ).trim();
 }
 
-// ==========================================
-// 8. INTELLIGENCE (REMINDERS & AI)
-// ==========================================
 async function handleIncomingMessage(message) {
     if (!message?.message || message.key?.fromMe) return;
     const senderJid = message.key?.remoteJid;
     if (!senderJid) return;
 
-    // Filter out group chats, broadcasts, and newsletters
     if (
         senderJid.endsWith('@g.us') ||
         senderJid === 'status@broadcast' ||
@@ -483,7 +550,6 @@ async function handleIncomingMessage(message) {
     const text = extractMessageText(message);
     if (!text) return;
 
-    // 3-second sender cooldown to prevent reply loops
     const lastMessage = senderCooldown.get(senderJid) || 0;
     if (Date.now() - lastMessage < 3000) return;
     senderCooldown.set(senderJid, Date.now());
@@ -558,7 +624,7 @@ async function handleIncomingMessage(message) {
 }
 
 // ==========================================
-// 9. SCHEDULER ENGINE
+// 7. BACKGROUND SCHEDULER
 // ==========================================
 cron.schedule('*/10 * * * * *', async () => {
     if (isSchedulerRunning || connectionState !== 'connected' || !sock) return;
@@ -587,7 +653,7 @@ cron.schedule('*/10 * * * * *', async () => {
 });
 
 // ==========================================
-// 10. SERVER START
+// 8. SERVER BOOT
 // ==========================================
 app.listen(PORT, '0.0.0.0', () => {
     console.log('====================================');
